@@ -414,6 +414,55 @@ async fn test_ref_unref_ops() {
   }
 }
 
+/// One event loop tick must resolve all completed ops, also when there are
+/// more than fit in one `__eventLoopTick` call. If the tick leaves ops for the
+/// next tick, a server that completes more ops in each tick than one call
+/// resolves keeps a queue that grows without limit (denoland/deno#37329).
+#[tokio::test]
+async fn test_event_loop_tick_resolves_all_completed_ops() {
+  const OPS: usize = 2000;
+  let (mut runtime, _dispatch_count) = setup(Mode::AsyncDeferred);
+  runtime
+    .execute_script(
+      "filename.js",
+      format!(
+        r#"
+        const {{ op_test }} = Deno.core.ops;
+        globalThis.resolved = 0;
+        for (let i = 0; i < {OPS}; i++) {{
+          op_test(42).then(() => globalThis.resolved++);
+        }}
+        "#
+      ),
+    )
+    .unwrap();
+  assert_eq!(runtime.main_realm().num_pending_ops(), OPS);
+
+  // Let all ops complete. They stay pending until the event loop resolves
+  // them.
+  for _ in 0..10 {
+    tokio::task::yield_now().await;
+  }
+  assert_eq!(runtime.main_realm().num_pending_ops(), OPS);
+
+  // Run one event loop tick.
+  std::future::poll_fn(|cx| {
+    let _ = runtime.poll_event_loop(cx, Default::default());
+    std::task::Poll::Ready(())
+  })
+  .await;
+
+  assert_eq!(runtime.main_realm().num_pending_ops(), 0);
+  let resolved = runtime
+    .execute_script("filename.js", "globalThis.resolved")
+    .unwrap();
+  deno_core::scope!(scope, runtime);
+  assert_eq!(
+    v8::Local::new(scope, &resolved).integer_value(scope),
+    Some(OPS as i64)
+  );
+}
+
 #[test]
 fn test_dispatch() {
   let (mut runtime, dispatch_count) = setup(Mode::Async);

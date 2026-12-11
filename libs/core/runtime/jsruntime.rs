@@ -3546,8 +3546,15 @@ impl JsRuntime {
     dispatched
   }
 
-  /// Phase 2c: Resolve completed async ops in a single Rust-to-JS call via
+  /// Phase 2c: Resolve completed async ops through
   /// `__eventLoopTick(promiseId, isOk, res, ...)`.
+  ///
+  /// One call takes at most `MAX_VEC_SIZE_FOR_OPS` arguments. If more ops are
+  /// ready, call `__eventLoopTick` again until it resolves all of them. Do not
+  /// leave ready ops for the next tick: work that does not go through ops (for
+  /// example, the HTTP server that dispatches requests to JS) can complete more
+  /// ops in each tick than one call resolves, and the queue then grows without
+  /// limit.
   ///
   /// If no ops are ready, returns Ok(false) and the
   /// caller should use drain_next_tick_and_macrotasks for any pending ticks.
@@ -3558,15 +3565,22 @@ impl JsRuntime {
   ) -> Result<bool, Box<JsError>> {
     const MAX_VEC_SIZE_FOR_OPS: usize = 1024;
 
+    let mut dispatched = false;
     let mut args: SmallVec<[v8::Local<v8::Value>; 32]> =
       SmallVec::with_capacity(32);
 
     // Completed async ops as (promiseId, isOk, res) triplets.
     loop {
-      // Ensure there is room for the next (promiseId, isOk, res) triplet
+      // Ensure there is room for the next (promiseId, isOk, res) triplet.
+      // If not, resolve this batch now and continue with the remaining ops.
+      // Resolving a promise does not run microtasks here, so the batch cannot
+      // complete more ops and the loop stops when the queue is empty.
       if args.len() + 3 > MAX_VEC_SIZE_FOR_OPS {
-        cx.waker().wake_by_ref();
-        break;
+        if !Self::call_event_loop_tick(scope, context_state, &args)? {
+          return Ok(false);
+        }
+        dispatched = true;
+        args.clear();
       }
 
       let Poll::Ready((promise_id, op_id, res)) =
@@ -3598,18 +3612,27 @@ impl JsRuntime {
     }
 
     // Skip the call if no ops completed.
-    let has_ops = !args.is_empty();
-    if !has_ops {
-      return Ok(false);
+    if args.is_empty() {
+      return Ok(dispatched);
     }
 
+    Self::call_event_loop_tick(scope, context_state, &args)
+  }
+
+  /// Call `__eventLoopTick` with one batch of completed ops. Returns Ok(false)
+  /// if the isolate is terminating.
+  fn call_event_loop_tick<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    context_state: &ContextState,
+    args: &[v8::Local<v8::Value>],
+  ) -> Result<bool, Box<JsError>> {
     let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
 
     v8::tc_scope!(let tc_scope, scope);
 
     let tick_cb = context_state.js_event_loop_tick_cb.borrow();
     let tick_fn = v8::Local::new(tc_scope, tick_cb.as_ref().unwrap());
-    tick_fn.call(tc_scope, undefined, args.as_slice());
+    tick_fn.call(tc_scope, undefined, args);
 
     if let Some(exception) = tc_scope.exception() {
       return exception_to_err_result(tc_scope, exception, false, true);
@@ -3618,7 +3641,7 @@ impl JsRuntime {
       return Ok(false);
     }
 
-    Ok(has_ops)
+    Ok(true)
   }
 
   /// Dispatch "rejectionhandled" events for promises that were previously
